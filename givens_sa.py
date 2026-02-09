@@ -1,4 +1,4 @@
-"""Simulated annealing with Givens rotations for symmetric matrix diagonalization."""
+"""Annealing with Givens rotations for symmetric matrix diagonalization."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ class SAResult:
     final_offdiag_norm: float
     accepted_moves: int
     iterations: int
+    annealer: str
 
 
 def _copy_matrix(matrix: Matrix) -> Matrix:
@@ -126,6 +127,23 @@ def _givens_similarity(matrix: Matrix, p: int, q: int, theta: float) -> Matrix:
     return rotated
 
 
+def _sample_quantum_step(
+    rng: random.Random,
+    angle_scale: float,
+    temperature_ratio: float,
+    field_ratio: float,
+    tunneling_prob: float,
+) -> float:
+    # Heavy-tailed jumps mimic tunneling events that can cross local barriers.
+    if rng.random() < tunneling_prob * field_ratio:
+        cauchy = math.tan(math.pi * rng.uniform(-0.49, 0.49))
+        step = angle_scale * (0.15 + field_ratio) * cauchy
+    else:
+        sigma = angle_scale * (0.15 + temperature_ratio) * (1.0 + 0.5 * field_ratio)
+        step = rng.gauss(0.0, sigma)
+    return max(min(step, math.pi / 2), -math.pi / 2)
+
+
 def diagonalize_symmetric_sa(
     matrix: Matrix,
     steps: int = 15_000,
@@ -133,15 +151,30 @@ def diagonalize_symmetric_sa(
     cooling: float = 0.9993,
     angle_scale: float = math.pi / 8,
     seed: int | None = None,
+    annealer: str = "simulated",
+    quantum_field: float = 0.45,
+    quantum_decay: float = 0.9995,
+    tunneling_prob: float = 0.20,
+    quantum_candidates: int = 3,
 ) -> SAResult:
     if not matrix or not _is_square(matrix):
         raise ValueError("Input matrix must be square.")
     if not _is_symmetric(matrix):
         raise ValueError("Input matrix must be symmetric.")
+    if annealer not in {"simulated", "quantum-mimic"}:
+        raise ValueError("annealer must be 'simulated' or 'quantum-mimic'.")
+    if quantum_field <= 0.0:
+        raise ValueError("quantum_field must be positive.")
+    if not (0.0 < quantum_decay <= 1.0):
+        raise ValueError("quantum_decay must be in (0, 1].")
+    if not (0.0 <= tunneling_prob <= 1.0):
+        raise ValueError("tunneling_prob must be between 0 and 1.")
+    if quantum_candidates < 1:
+        raise ValueError("quantum_candidates must be at least 1.")
 
     n = len(matrix)
     if n < 2:
-        return SAResult(_copy_matrix(matrix), _identity(n), 0.0, 0.0, 0, 0)
+        return SAResult(_copy_matrix(matrix), _identity(n), 0.0, 0.0, 0, 0, annealer)
 
     rng = random.Random(seed)
 
@@ -165,14 +198,44 @@ def diagonalize_symmetric_sa(
             2.0 * current[p][q], current[q][q] - current[p][p]
         )
         temp = max(initial_temp * (cooling**k), 1e-15)
-        sigma = angle_scale * (temp / initial_temp)
-        theta = jacobi_theta + rng.gauss(0.0, sigma)
+        temp_ratio = temp / initial_temp
 
-        candidate = _givens_similarity(current, p, q, theta)
-        candidate_offdiag = offdiag_frobenius_norm(candidate)
-        delta = candidate_offdiag - current_offdiag
+        if annealer == "quantum-mimic":
+            field = max(quantum_field * (quantum_decay**k), 1e-15)
+            field_ratio = field / quantum_field
 
-        if delta <= 0.0 or rng.random() < math.exp(-delta / temp):
+            candidate = None
+            candidate_offdiag = float("inf")
+            candidate_theta = 0.0
+            for _ in range(quantum_candidates):
+                theta = jacobi_theta + _sample_quantum_step(
+                    rng, angle_scale, temp_ratio, field_ratio, tunneling_prob
+                )
+                trial = _givens_similarity(current, p, q, theta)
+                trial_offdiag = offdiag_frobenius_norm(trial)
+                if trial_offdiag < candidate_offdiag:
+                    candidate = trial
+                    candidate_offdiag = trial_offdiag
+                    candidate_theta = theta
+            assert candidate is not None  # guarded by quantum_candidates >= 1
+            theta = candidate_theta
+
+            delta = candidate_offdiag - current_offdiag
+            # The field lowers effective barriers early, then fades to classical SA.
+            effective_delta = delta - 0.08 * field
+            effective_temp = max(temp + 0.25 * field, 1e-15)
+            accept = effective_delta <= 0.0 or rng.random() < math.exp(
+                -effective_delta / effective_temp
+            )
+        else:
+            sigma = angle_scale * temp_ratio
+            theta = jacobi_theta + rng.gauss(0.0, sigma)
+            candidate = _givens_similarity(current, p, q, theta)
+            candidate_offdiag = offdiag_frobenius_norm(candidate)
+            delta = candidate_offdiag - current_offdiag
+            accept = delta <= 0.0 or rng.random() < math.exp(-delta / temp)
+
+        if accept:
             current = candidate
             current_offdiag = candidate_offdiag
             _rotate_columns_in_place(transform, p, q, theta)
@@ -190,6 +253,7 @@ def diagonalize_symmetric_sa(
         final_offdiag_norm=best_offdiag,
         accepted_moves=accepted,
         iterations=steps,
+        annealer=annealer,
     )
 
 
@@ -228,8 +292,8 @@ def _format_matrix(matrix: Matrix, digits: int = 4) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Diagonalize a symmetric matrix using simulated annealing with "
-            "Givens rotations."
+            "Diagonalize a symmetric matrix using SA or quantum-inspired SA "
+            "with Givens rotations."
         )
     )
     parser.add_argument("--n", type=int, default=6, help="Matrix size (n x n).")
@@ -251,6 +315,36 @@ def main() -> None:
         action="store_true",
         help="Print input and final matrix.",
     )
+    parser.add_argument(
+        "--annealer",
+        choices=("simulated", "quantum-mimic"),
+        default="simulated",
+        help="Acceptance dynamics: plain SA or a quantum-inspired mimic.",
+    )
+    parser.add_argument(
+        "--quantum-field",
+        type=float,
+        default=0.45,
+        help="Initial field strength for quantum-mimic mode.",
+    )
+    parser.add_argument(
+        "--quantum-decay",
+        type=float,
+        default=0.9995,
+        help="Per-step decay of quantum field in quantum-mimic mode.",
+    )
+    parser.add_argument(
+        "--tunneling-prob",
+        type=float,
+        default=0.20,
+        help="Base probability of heavy-tailed tunneling moves.",
+    )
+    parser.add_argument(
+        "--quantum-candidates",
+        type=int,
+        default=3,
+        help="Number of trial angles per step in quantum-mimic mode.",
+    )
     args = parser.parse_args()
 
     if args.n < 2:
@@ -264,13 +358,19 @@ def main() -> None:
         steps=args.steps,
         cooling=args.cooling,
         seed=args.seed + 1,
+        annealer=args.annealer,
+        quantum_field=args.quantum_field,
+        quantum_decay=args.quantum_decay,
+        tunneling_prob=args.tunneling_prob,
+        quantum_candidates=args.quantum_candidates,
     )
 
     recon_err = _relative_reconstruction_error(
         matrix, result.diagonalized, result.orthogonal
     )
 
-    print("=== Givens + Simulated Annealing Diagonalization ===")
+    print("=== Givens Annealing Diagonalization ===")
+    print(f"annealer: {result.annealer}")
     print(f"matrix size: {args.n} x {args.n}")
     print(f"iterations: {result.iterations}")
     print(f"accepted moves: {result.accepted_moves}")
